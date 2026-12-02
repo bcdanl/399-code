@@ -1,0 +1,1831 @@
+---
+title: "Classwork 5 — Answer Key"
+subtitle: "Map Canadian Wildfire Smoke with `geom_sf()`"
+date: 2026-09-30
+description: "Read boundary and smoke data from course URLs, join them, and build projected maps with geom_sf(): choropleths, points, plumes, small multiples, and spatial joins."
+from: markdown+emoji
+execute:
+  eval: true
+  echo: true
+  message: false
+  warning: false
+knitr:
+  opts_chunk:
+    dev: ragg_png
+    dpi: 160
+    fig-align: center
+    fig-width: 9
+    fig-height: 5.5
+---
+
+::: {.callout-important}
+## Goal
+
+Map the Canadian wildfire smoke episode that reached the U.S. Midwest on June 27–29, 2023, and connect it to the 2023 Canadian fire season. Every map should state its date, unit, geography, and data source.
+:::
+
+::: {.callout-important}
+**Answer key.** Complete each prompt first, then expand its solution panel. Code that reads the course files from their URLs is displayed but not evaluated during rendering; the rendered figures use identical local copies of the same files.
+:::
+
+Work with a partner. One person drives the code while the other checks join keys, projections, color scales, and labels. Switch roles after Part 2.
+
+::: {.callout-note}
+## Core path for one 75-minute meeting
+
+This classwork is longer than one class meeting. In class, complete the **core path: Parts 0–4 and Part 7A**. Parts 5, 6, 7B, 8, 9, and 10 are extensions to finish after class or to use as practice for your project.
+:::
+
+By the end, you should be able to:
+
+1. read boundary files with `read_sf()` and data tables with `read_csv()` directly from their URLs, keeping `GEOID` as text,
+2. draw and layer maps with `geom_sf()` and choose a projection with `coord_sf()`,
+3. join a data table to county polygons by `GEOID`, build continuous and binned choropleth maps, and keep missing values missing,
+4. turn longitude–latitude tables into points with `st_as_sf()` and compare days with `facet_wrap()` small multiples,
+5. combine layers with spatial joins (`st_filter()`, `st_join()`) and combine counties with `group_by()` and `summarize()`, and
+6. explain in plain words what each map can and cannot show.
+
+# 🧰 Part 0: Read the course files
+
+The course publishes every file used in this classwork at `https://bcdanl.github.io/data/`.
+
+| File | One row is |
+|---|---|
+| `wildfire_us_counties_2020.geojson` | a county of the contiguous U.S. (incl. DC), with 2020 population |
+| `wildfire_us_states_2020.geojson` | a state (48 states + DC) |
+| `wildfire_canada_provinces_2021.geojson` | a Canadian province or territory |
+| `wildfire_hms_smoke_2023_06.geojson` | a smoke plume drawn by NOAA analysts from satellite images, June 2023 |
+| `wildfire_nbac_burned_area_2023.geojson` | the burned-area outline of one 2023 Canadian fire |
+| `wildfire_smoke_county_day_2023_06.csv` | a county on one day of June 2023 (smoke and total PM2.5) |
+| `wildfire_smoke_county_month_2006_2025.csv` | a county in one month, 2006–2025 |
+| `wildfire_ember_county_day_2023_06.csv` | a county on one day of June 2023 (EPA model estimates) |
+| `wildfire_aqs_pm25_2023_06.csv` | an air-quality monitor on one day of June 2023 |
+| `wildfire_firms_canada_2023.csv` | a satellite fire detection in Canada, 2023 |
+
+PM2.5 is fine particulate matter, measured in micrograms per cubic meter (µg/m³). The files describe fires, smoke, air quality, boundaries, and population.
+
+In the smoke tables, `total_pm25` is PM2.5 from all sources. `smoke_pm25` is the part of PM2.5 above a place's usual no-smoke level, counted only on days when satellite images show a smoke plume overhead; on other days it is set to 0. Both are estimated on a 15 km grid that fills in the gaps between air monitors (researchers call this method *kriging*, hence "kriged" in the map captions), then averaged over each county's residents (weighted by population). Because `smoke_pm25` is a difference, it can be slightly negative.
+
+## 0A. Load packages
+
+```{r}
+#| label: setup
+#| eval: false
+library(tidyverse)
+library(sf)
+library(scales)
+```
+
+::: {.callout-tip collapse="true"}
+## Check the package setup
+
+```{r}
+library(tidyverse)
+library(sf)
+library(scales)
+```
+
+`sf` reads and draws map data; `tidyverse` loads `dplyr`, `readr`, `lubridate`, and `ggplot2`; `scales` formats legend labels.
+:::
+
+```{r}
+#| label: load-course-data
+#| include: false
+course_file <- function(name) {
+  local <- file.path("/Users/bchoe/Documents/bcdanl.github.io/data", name)
+  if (file.exists(local)) local else paste0("https://bcdanl.github.io/data/", name)
+}
+
+counties <- read_sf(course_file("wildfire_us_counties_2020.geojson"))
+states <- read_sf(course_file("wildfire_us_states_2020.geojson"))
+provinces <- read_sf(course_file("wildfire_canada_provinces_2021.geojson"))
+plumes <- read_sf(course_file("wildfire_hms_smoke_2023_06.geojson"))
+nbac <- read_sf(course_file("wildfire_nbac_burned_area_2023.geojson"))
+
+smoke_day <- read_csv(
+  course_file("wildfire_smoke_county_day_2023_06.csv"),
+  col_types = cols(GEOID = col_character())
+)
+smoke_month <- read_csv(
+  course_file("wildfire_smoke_county_month_2006_2025.csv"),
+  col_types = cols(GEOID = col_character())
+)
+ember <- read_csv(
+  course_file("wildfire_ember_county_day_2023_06.csv"),
+  col_types = cols(GEOID = col_character())
+)
+aqs <- read_csv(
+  course_file("wildfire_aqs_pm25_2023_06.csv"),
+  col_types = cols(GEOID = col_character(), site_id = col_character())
+)
+fires <- read_csv(
+  course_file("wildfire_firms_canada_2023.csv"),
+  col_types = cols(acq_time = col_character())
+)
+```
+
+## 0B. Read the files from their URLs
+
+Use `read_sf()` for the five GeoJSON boundary and shape files and `read_csv()` for the five tables. The county code `GEOID` is a five-character FIPS code with leading zeros (`"01001"` is Autauga County, Alabama), so tell `read_csv()` to keep it as text with `col_character()`. Do the same for the monitor ID `site_id` and the fire detection time `acq_time` (`"0450"` means 04:50 UTC).
+
+```{r}
+#| eval: false
+# Boundaries and shapes (GeoJSON)
+counties <- ___("https://bcdanl.github.io/data/wildfire_us_counties_2020.geojson")
+states <- ___("https://bcdanl.github.io/data/wildfire_us_states_2020.geojson")
+provinces <- ___("https://bcdanl.github.io/data/wildfire_canada_provinces_2021.geojson")
+plumes <- ___("https://bcdanl.github.io/data/wildfire_hms_smoke_2023_06.geojson")
+nbac <- ___("https://bcdanl.github.io/data/wildfire_nbac_burned_area_2023.geojson")
+
+# Data tables (CSV)
+smoke_day <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_smoke_county_day_2023_06.csv",
+  col_types = cols(GEOID = ___)
+)
+smoke_month <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_smoke_county_month_2006_2025.csv",
+  col_types = cols(GEOID = ___)
+)
+ember <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_ember_county_day_2023_06.csv",
+  col_types = cols(GEOID = ___)
+)
+aqs <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_aqs_pm25_2023_06.csv",
+  col_types = cols(GEOID = ___, site_id = ___)
+)
+fires <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_firms_canada_2023.csv",
+  col_types = cols(acq_time = ___)
+)
+```
+
+::: {.callout-tip collapse="true"}
+## Check the URL imports
+
+```{r}
+#| eval: false
+# Boundaries and shapes (GeoJSON)
+counties <- read_sf("https://bcdanl.github.io/data/wildfire_us_counties_2020.geojson")
+states <- read_sf("https://bcdanl.github.io/data/wildfire_us_states_2020.geojson")
+provinces <- read_sf("https://bcdanl.github.io/data/wildfire_canada_provinces_2021.geojson")
+plumes <- read_sf("https://bcdanl.github.io/data/wildfire_hms_smoke_2023_06.geojson")
+nbac <- read_sf("https://bcdanl.github.io/data/wildfire_nbac_burned_area_2023.geojson")
+
+# Data tables (CSV)
+smoke_day <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_smoke_county_day_2023_06.csv",
+  col_types = cols(GEOID = col_character())
+)
+smoke_month <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_smoke_county_month_2006_2025.csv",
+  col_types = cols(GEOID = col_character())
+)
+ember <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_ember_county_day_2023_06.csv",
+  col_types = cols(GEOID = col_character())
+)
+aqs <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_aqs_pm25_2023_06.csv",
+  col_types = cols(GEOID = col_character(), site_id = col_character())
+)
+fires <- read_csv(
+  "https://bcdanl.github.io/data/wildfire_firms_canada_2023.csv",
+  col_types = cols(acq_time = col_character())
+)
+```
+
+`read_sf()` returns an `sf` object with a `geometry` column, and it reads `GEOID` in the county file as text automatically. For CSV files, `read_csv()` guesses each column type from the first rows, so declaring `col_character()` makes the key type certain instead of lucky.
+:::
+
+## 0C. Check rows, keys, and the coordinate reference system
+
+```{r}
+#| eval: false
+c(
+  counties = nrow(___),
+  states = nrow(___),
+  provinces = nrow(___),
+  smoke_counties = n_distinct(smoke_day$___)
+)
+
+st_crs(counties)$epsg
+class(counties)
+
+as.numeric("01001")
+```
+
+1. Do the row counts match 3,108 counties, 49 states (48 + DC), and 13 provinces and territories? Does the daily smoke table cover every county?
+2. Which coordinate reference system (CRS) do the files use, and in what units are the coordinates?
+3. What does `as.numeric("01001")` return? Why would a numeric `GEOID` break a join with `counties`?
+
+::: {.callout-tip collapse="true"}
+## Check the row counts and CRS
+
+```{r}
+c(
+  counties = nrow(counties),
+  states = nrow(states),
+  provinces = nrow(provinces),
+  smoke_counties = n_distinct(smoke_day$GEOID)
+)
+
+st_crs(counties)$epsg
+class(counties)
+
+as.numeric("01001")
+```
+
+The counts match: 3,108 counties, 49 states, and 13 provinces, and the daily smoke table covers all 3,108 county codes. The CRS is EPSG:4326 (WGS 84), so coordinates are longitude and latitude in degrees. `as.numeric("01001")` returns `1001`: the leading zero is gone. If `GEOID` is a number in the smoke table but text in `counties`, `left_join()` stops with an error saying it can't join the two `GEOID` columns because their types are incompatible. If you turn the number back into text, `"1001"` still does not match `"01001"`. The join then runs with no error, but the 287 counties in the six states whose FIPS codes start with 0 (Alabama 01, Arizona 04, Arkansas 05, California 06, Colorado 08, Connecticut 09) get missing (`NA`) smoke values. This silent failure is worse than the error.
+:::
+
+## 0D. Set a map theme once
+
+`theme_void()` removes axes and grid lines that a map does not need. Setting it once with `theme_set()` applies it to every later plot.
+
+```{r}
+#| eval: false
+theme_set(
+  theme_void(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      plot.caption = element_text(hjust = 0, color = "grey40"),
+      plot.margin = margin(8, 8, 8, 8)
+    )
+)
+```
+
+::: {.callout-tip collapse="true"}
+## Check the map theme
+
+```{r}
+theme_set(
+  theme_void(base_size = 12) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      plot.caption = element_text(hjust = 0, color = "grey40"),
+      plot.margin = margin(8, 8, 8, 8)
+    )
+)
+```
+:::
+
+# 🗺️ Part 1: First maps and layers
+
+## 1A. Counties with state borders on top
+
+Draw the counties first, then the states with no fill so that only their borders show. `coord_sf(crs = "ESRI:102003")` draws the map in an Albers equal-area projection for the contiguous U.S.; Part 2 compares projections.
+
+```{r}
+#| eval: false
+ggplot() +
+  geom_sf(data = counties, fill = "grey92", color = "white", linewidth = 0.05) +
+  geom_sf(data = states, fill = NA, 
+          color = "grey25", 
+          linewidth = 0.3) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Counties and states of the contiguous United States",
+    subtitle = "3,108 counties (including DC) under 48 state borders and DC",
+    caption = "Source: U.S. Census Bureau 2020 cartographic boundaries. Albers equal-area projection."
+  )
+```
+
+What happens if you swap the order of the two `geom_sf()` layers? Why do the states need `fill = NA`?
+
+::: {.callout-tip collapse="true"}
+## Check the layered map
+
+```{r}
+ggplot() +
+  geom_sf(data = counties, fill = "grey92", color = "white", linewidth = 0.05) +
+  geom_sf(data = states, fill = NA, color = "grey25", linewidth = 0.3) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Counties and states of the contiguous United States",
+    subtitle = "3,108 counties (including DC) under 48 state borders and DC",
+    caption = "Source: U.S. Census Bureau 2020 cartographic boundaries. Albers equal-area projection."
+  )
+```
+
+`ggplot2` draws layers in order, so a later layer covers an earlier one. If the grey counties came second, they would paint over the state borders. `fill = NA` makes the state polygons transparent, so the county layer underneath stays visible and only the state outlines are added.
+:::
+
+## 1B. Dissolve counties into Census divisions
+
+`group_by()` followed by `summarize()` on an `sf` object also merges (unions) the polygons in each group. Combine the counties into the nine Census divisions, adding up the population and counting the counties.
+
+```{r}
+#| eval: false
+divisions <- counties |>
+  group_by(region, division) |>
+  summarize(
+    pop_2020 = sum(pop_2020),
+    n_counties = n(),
+    .groups = "drop"
+  )
+
+divisions |>
+  st_drop_geometry() |>
+  arrange(desc(pop_2020))
+```
+
+`st_drop_geometry()` removes the geometry column, so the result prints as an ordinary table; use it whenever you want numbers rather than a map.
+
+Now map the divisions and label each one with its name and population. The course county file was simplified one shared border at a time, so two neighboring counties still share exactly the same border line, and the dissolve leaves no gaps inside a division. A thin white outline (`color = "white"`) separates neighboring divisions cleanly.
+
+```{r}
+#| eval: false
+ggplot(divisions) +
+  geom_sf(aes(fill = pop_2020), color = "white", linewidth = 0.3) +
+  geom_sf_label(
+    aes(label = paste0(str_wrap(division, 12), "\n", round(pop_2020 / 1e6, 1), "M")),
+    size = 2.6,
+    lineheight = 0.9
+  ) +
+  # scale_fill_brewer(palette = "Set3") +
+  scale_fill_viridis_c() +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "The nine Census divisions, dissolved from 3,108 counties",
+    subtitle = "Labels show each division's 2020 population in millions",
+    caption = "Source: U.S. Census Bureau 2020 cartographic boundaries and population. Albers equal-area projection."
+  )
+```
+
+Which division has the most people, and how many counties does it contain? Which division has the most counties? Do the dissolved polygons still show county borders? Which lines does the white outline draw?
+
+::: {.callout-tip collapse="true"}
+## Check the Census divisions
+
+```{r}
+divisions <- counties |>
+  group_by(region, division) |>
+  summarize(
+    pop_2020 = sum(pop_2020),
+    n_counties = n(),
+    .groups = "drop"
+  )
+
+divisions |>
+  st_drop_geometry() |>
+  arrange(desc(pop_2020))
+```
+
+```{r}
+ggplot(divisions) +
+  geom_sf(aes(fill = division), color = "white", linewidth = 0.3, show.legend = FALSE) +
+  geom_sf_label(
+    aes(label = paste0(str_wrap(division, 12), "\n", round(pop_2020 / 1e6, 1), "M")),
+    size = 2.6,
+    lineheight = 0.9
+  ) +
+  scale_fill_brewer(palette = "Set3") +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "The nine Census divisions, dissolved from 3,108 counties",
+    subtitle = "Labels show each division's 2020 population in millions",
+    caption = "Source: U.S. Census Bureau 2020 cartographic boundaries and population. Albers equal-area projection."
+  )
+```
+
+The South Atlantic division has the most people (66.1 million) in 588 counties. West North Central has the most counties (618) but only 21.6 million people, the third-smallest total. The county borders are gone: each division is now one (multi)polygon with one row. The white outline traces only the borders between divisions and the outer edges of the country (the land borders with Canada and Mexico, the coasts, the Great Lakes shores, and the shores of hundreds of islands, most of them too small to see). Because neighboring counties in the course file share exactly the same border lines, the dissolve leaves no gaps or slivers inside a division, so no stray white lines appear inside it.
+:::
+
+# 🧭 Part 2: Projections
+
+## 2A. The same map in two projections
+
+Save the base map of Canadian provinces and U.S. states as an object, then add two different `coord_sf()` projections: `4326` (unprojected longitude/latitude) and `"ESRI:102009"` (North America Lambert Conformal Conic).
+
+```{r}
+#| eval: false
+north_america <- ggplot() +
+  geom_sf(data = provinces, fill = "grey85", color = "white", linewidth = 0.2) +
+  geom_sf(data = states, fill = "grey70", color = "white", linewidth = 0.2) +
+  labs(
+    subtitle = "13 Canadian provinces and territories; 48 U.S. states and DC",
+    caption = "Sources: Statistics Canada 2021 and U.S. Census Bureau 2020 boundaries."
+  )
+
+north_america
+
+north_america +
+  coord_sf(crs = "EPSG:4326") +
+  labs(title = "Unprojected longitude and latitude (EPSG:4326)")
+
+north_america +
+  coord_sf(crs = "ESRI:102009") +
+  labs(title = "North America Lambert Conformal Conic (ESRI:102009)")
+```
+
+Compare the Arctic islands and the U.S.–Canada border along the 49th parallel in the two maps. Which projection makes northern Canada look too large?
+
+::: {.callout-tip collapse="true"}
+## Check the two projections
+
+```{r}
+north_america <- ggplot() +
+  geom_sf(data = provinces, fill = "grey85", color = "white", linewidth = 0.2) +
+  geom_sf(data = states, fill = "grey70", color = "white", linewidth = 0.2) +
+  labs(
+    subtitle = "13 Canadian provinces and territories; 48 U.S. states and DC",
+    caption = "Sources: Statistics Canada 2021 and U.S. Census Bureau 2020 boundaries."
+  )
+
+north_america +
+  coord_sf(crs = 4326) +
+  labs(title = "Unprojected longitude and latitude (EPSG:4326)")
+
+north_america +
+  coord_sf(crs = "ESRI:102009") +
+  labs(title = "North America Lambert Conformal Conic (ESRI:102009)")
+```
+
+In EPSG:4326 every degree of longitude gets the same width, even near the pole where real distances between meridians shrink, so the Arctic islands are stretched east–west and northern Canada looks much too large. The 49th-parallel border is a straight horizontal line. In ESRI:102009 the parallels curve, the border bends, and the northern islands shrink toward their true shape.
+:::
+
+## 2B. `coord_sf()` versus `st_transform()`
+
+`coord_sf(crs = ...)` changes only how a plot is drawn. `st_transform()` changes the coordinates stored in the data. Transform the states to ESRI:102009 and compare the bounding boxes.
+
+```{r}
+#| eval: false
+states_lcc <- st_transform(states, crs = "ESRI:102009")
+
+st_bbox(states)
+st_bbox(states_lcc)
+st_crs(states)$units
+st_crs(states_lcc)$units
+```
+
+In what units are the two bounding boxes? When would you want to transform the data rather than only the plot?
+
+::: {.callout-tip collapse="true"}
+## Check the transformation
+
+```{r}
+states_lcc <- st_transform(states, crs = "ESRI:102009")
+
+st_bbox(states)
+st_bbox(states_lcc)
+st_crs(states_lcc)$units
+```
+
+The original box is in degrees of longitude and latitude (about −124.8 to −66.9 and 24.5 to 49.4). The transformed box is in meters measured from the projection's center. Transform the data when a later calculation needs projected coordinates, such as measuring distances or areas in meters; for drawing alone, `coord_sf()` is enough.
+:::
+
+## 2C. Zoom in on the Great Lakes
+
+Zoom in to longitudes −97 to −74 and latitudes 36 to 50. Because these limits are in degrees while the map is projected, tell `coord_sf()` that the limits use EPSG:4326 with `default_crs = st_crs(4326)`.
+
+```{r}
+#| eval: false
+north_america +
+  coord_sf(
+    crs = "ESRI:102009",
+    xlim = c(-97, -74),
+    ylim = c(36, 50),
+    default_crs = st_crs(4326)
+  ) +
+  labs(title = "The Great Lakes and the Midwest")
+```
+
+What happens if you delete the `default_crs` line? Why?
+
+::: {.callout-tip collapse="true"}
+## Check the zoomed map
+
+```{r}
+north_america +
+  coord_sf(
+    crs = "ESRI:102009",
+    xlim = c(-97, -74),
+    ylim = c(36, 50),
+    default_crs = st_crs(4326)
+  ) +
+  labs(title = "The Great Lakes and the Midwest")
+```
+
+Without `default_crs`, `coord_sf()` reads −97 to −74 and 36 to 50 as **meters** in the projected CRS. That window is only about 23 meters wide and 14 meters tall, next to the projection's center (96° W, 40° N, on the Kansas–Nebraska border), so no borders or shapes appear. Depending on your graphics device, you see either one flat grey patch (the inside of a single state) or an empty panel with only the titles; either way, it is not the Great Lakes.
+:::
+
+# 🔗 Part 3: Join smoke data to counties — June 28, 2023
+
+## 3A. Filter one day and check the keys
+
+Before any join, check that the keys match in both directions with `anti_join()`, which keeps the rows that have **no** match.
+
+```{r}
+#| eval: false
+smoke_0628 <- smoke_day |>
+  filter(date == as.Date("2023-06-28"))
+
+nrow(smoke_0628)
+
+smoke_0628 |> anti_join(counties, by = "GEOID") |> nrow()
+
+counties |> anti_join(smoke_0628, by = "GEOID") |> nrow()
+```
+
+How many rows does `smoke_0628` have? How many county codes fail to match in each direction?
+
+::: {.callout-tip collapse="true"}
+## Check the key audit
+
+```{r}
+smoke_0628 <- smoke_day |>
+  filter(date == as.Date("2023-06-28"))
+
+nrow(smoke_0628)
+
+smoke_0628 |> anti_join(counties, by = "GEOID") |> nrow()
+counties |> anti_join(smoke_0628, by = "GEOID") |> nrow()
+```
+
+`smoke_0628` has 3,108 rows, one per county. Both `anti_join()` checks return 0, so every smoke row finds a county polygon and every county polygon finds a smoke value.
+:::
+
+## 3B. Join the table to the polygons
+
+```{r}
+#| eval: false
+smoke_0628_map <- counties |>
+  left_join(smoke_0628, by = "GEOID")
+
+class(smoke_0628)
+class(smoke_0628_map)
+nrow(smoke_0628_map)
+```
+
+Why should the `sf` object `counties` be on the left side of `left_join()`?
+
+::: {.callout-tip collapse="true"}
+## Check the join
+
+```{r}
+smoke_0628_map <- counties |>
+  left_join(smoke_0628, by = "GEOID")
+
+class(smoke_0628_map)
+nrow(smoke_0628_map)
+```
+
+A join keeps the class of its left table. Starting from `counties` keeps the `sf` class and the `geometry` column, so `geom_sf()` can draw the result. The joined object still has 3,108 rows: one county, one geometry, one smoke value.
+:::
+
+## 3C. A continuous color scale
+
+Map the smoke PM2.5 column with a continuous color scale.
+
+```{r}
+#| eval: false
+p <- ggplot(smoke_0628_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "inferno", direction = -1) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Wildfire smoke PM2.5 on June 28, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average, contiguous U.S.",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+
+
+p
+
+
+
+p + 
+  scale_fill_fermenter(
+    palette = "YlOrRd", direction = 1,
+    breaks = c(10, 15, 30, 75, 150),
+    name = "PM2.5 (µg/m³)"
+)
+```
+
+Where is the smoke heaviest? Can you tell a county at 10 µg/m³ from one at 30 µg/m³?
+
+::: {.callout-tip collapse="true"}
+## Check the continuous map
+
+```{r}
+ggplot(smoke_0628_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "inferno", direction = -1) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Wildfire smoke PM2.5 on June 28, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average, contiguous U.S.",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+The darkest counties form two cores, in central Illinois and in northeastern Ohio, inside a wide band of heavy smoke from Wisconsin and Iowa to Pennsylvania. Because the color scale must stretch up to about 197 µg/m³, counties at 10 and 30 µg/m³ both get pale yellow-orange colors that are hard to tell apart, and you cannot read off which counties are above 35.
+:::
+
+## 3D. A binned color scale with meaningful breaks
+
+Use breaks at 5, 15, 35, 75, and 150 µg/m³; 35 µg/m³ is the EPA 24-hour PM2.5 standard. Small negative smoke values (measurement noise from subtracting the usual level; see Part 0) fall into the lowest bin.
+
+```{r}
+#| eval: false
+ggplot(smoke_0628_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(
+    palette = "YlOrRd",
+    direction = 1,
+    breaks = c(5, 15, 35, 75, 150)
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Wildfire smoke PM2.5 on June 28, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average; 35 = EPA 24-hour standard",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+
+smoke_0628_map |>
+  st_drop_geometry() |>
+  summarize(
+    counties_over_35 = sum(smoke_pm25 > ___),
+    people_over_35_millions = sum(pop_2020[smoke_pm25 > ___]) / 1e6
+  )
+```
+
+Which map shows more clearly where smoke exceeded 35 µg/m³? How many counties, and how many people, had smoke above 35 µg/m³ on June 28?
+
+Optional: replace the breaks with `quantile(smoke_0628_map$smoke_pm25, c(0.2, 0.4, 0.6, 0.8))`, which puts one-fifth of the counties in each color. Which counties change color? Which set of breaks would you show a reader, and why?
+
+::: {.callout-tip collapse="true"}
+## Check the binned map
+
+```{r}
+ggplot(smoke_0628_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(
+    palette = "YlOrRd",
+    direction = 1,
+    breaks = c(5, 15, 35, 75, 150)
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Wildfire smoke PM2.5 on June 28, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average; 35 = EPA 24-hour standard",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+
+smoke_0628_map |>
+  st_drop_geometry() |>
+  summarize(
+    counties_over_35 = sum(smoke_pm25 > 35),
+    people_over_35_millions = sum(pop_2020[smoke_pm25 > 35]) / 1e6
+  )
+```
+
+The binned map shows the 35 µg/m³ boundary directly: every county in the three darkest bins is above the standard, and the low and moderate counties split into distinct colors. On June 28, 842 counties with about 76.5 million people had smoke PM2.5 above 35 µg/m³.
+
+Optional quintile breaks:
+
+```{r}
+quantile(smoke_0628_map$smoke_pm25, c(0.2, 0.4, 0.6, 0.8))
+
+ggplot(smoke_0628_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(
+    palette = "YlOrRd",
+    direction = 1,
+    breaks = quantile(smoke_0628_map$smoke_pm25, c(0.2, 0.4, 0.6, 0.8)),
+    labels = label_number(accuracy = 0.1)
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Wildfire smoke PM2.5 on June 28, 2023, with quintile breaks",
+    subtitle = "Daily smoke PM2.5, county population-weighted average; each color holds one-fifth of the counties",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+The quintile breaks are about 2.4, 6.5, 15.3, and 54.8 µg/m³. Each color now holds the same number of counties, so three of the five colors go to counties below 15 µg/m³: Georgia, the Carolinas, and much of Texas and the Plains turn orange although their smoke was light. At the top, one dark red class holds everything above 55 µg/m³, so the two cores above 150 in Illinois and Ohio vanish into one solid block from Iowa to Pennsylvania, and no color marks the 35 µg/m³ standard. The quintile map makes lightly smoky places look worse and hides differences where the smoke was heaviest. Show a reader the map with breaks at 5, 15, 35, 75, and 150, because each of those colors has a fixed meaning that does not change from day to day.
+:::
+
+## 3E. The five smokiest counties
+
+```{r}
+#| eval: false
+smoke_0628_map |>
+  # st_drop_geometry() |>
+  slice_max(smoke_pm25, n = 5) |>
+  select(county_name, STUSPS, smoke_pm25, total_pm25, pop_2020)
+```
+
+Which state holds the five smokiest counties? Are they large or small counties by population?
+
+::: {.callout-tip collapse="true"}
+## Check the top five counties
+
+```{r}
+smoke_0628_map |>
+  st_drop_geometry() |>
+  slice_max(smoke_pm25, n = 5) |>
+  select(county_name, STUSPS, smoke_pm25, total_pm25, pop_2020)
+```
+
+All five are in central Illinois: De Witt (196.9 µg/m³), McLean (193.6), Piatt (193.1), Macon (192.6), and Champaign (185.1). They range from small (De Witt, about 15,500 people) to mid-sized (Champaign, about 206,000 people), so the worst smoke was not limited to big cities.
+:::
+
+## 3F. Missing is not zero
+
+Air-quality monitors exist in only some counties. When you join monitor readings to all counties with `left_join()`, a county without a monitor gets `NA`. `na.value` sets the color for `NA` values; a binned legend does not show it, so say in the subtitle what grey means.
+
+```{r}
+#| eval: false
+monitor_0628 <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  group_by(___) |>
+  summarize(pm25 = mean(pm25))
+
+monitor_map <- counties |>
+  left_join(monitor_0628, by = ___)
+
+ggplot(monitor_map) +
+  geom_sf(aes(fill = pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(
+    palette = "YlOrRd", direction = 1,
+    breaks = c(5, 15, 35, 75, 150),
+    na.value = ___
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Only some counties have an air-quality monitor, June 28, 2023",
+    subtitle = "Daily total PM2.5, mean of the EPA monitors in each county (µg/m³); grey = no monitor reported",
+    fill = "µg/m³",
+    caption = "Source: EPA Air Quality System. Albers equal-area projection."
+  )
+
+monitor_map |>
+  st_drop_geometry() |>
+  summarize(
+    counties = n(),
+    with_monitor = sum(!is.na(pm25)),
+    share_of_people = sum(pop_2020[!is.na(pm25)]) / sum(pop_2020),
+    mean_na_left_out = mean(pm25, na.rm = ___),
+    mean_na_as_zero = mean(replace_na(pm25, ___))
+  )
+```
+
+How many counties have a monitor, and what share of people live in them? Why is a grey county not a county with clean air? What happens to the average if you code grey counties as 0, and why is that wrong?
+
+::: {.callout-tip collapse="true"}
+## Check the missing values
+
+```{r}
+monitor_0628 <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  group_by(GEOID) |>
+  summarize(pm25 = mean(pm25))
+
+monitor_map <- counties |>
+  left_join(monitor_0628, by = "GEOID")
+
+ggplot(monitor_map) +
+  geom_sf(aes(fill = pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(
+    palette = "YlOrRd", direction = 1,
+    breaks = c(5, 15, 35, 75, 150),
+    na.value = "grey85"
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Only some counties have an air-quality monitor, June 28, 2023",
+    subtitle = "Daily total PM2.5, mean of the EPA monitors in each county (µg/m³); grey = no monitor reported",
+    fill = "µg/m³",
+    caption = "Source: EPA Air Quality System. Albers equal-area projection."
+  )
+
+monitor_map |>
+  st_drop_geometry() |>
+  summarize(
+    counties = n(),
+    with_monitor = sum(!is.na(pm25)),
+    share_of_people = sum(pop_2020[!is.na(pm25)]) / sum(pop_2020),
+    mean_na_left_out = mean(pm25, na.rm = TRUE),
+    mean_na_as_zero = mean(replace_na(pm25, 0))
+  )
+```
+
+Only 507 of the 3,108 counties had a monitor reporting on June 28, although they hold about 61% of the population (monitors sit mostly in cities). Even in Illinois, home of the five smokiest counties, only 15 of 102 counties had one. Grey means "no measurement", not clean air: the county estimates in Part 3 show heavy smoke across many grey Midwest counties. Leaving the grey counties out, the average monitored county had 35.1 µg/m³; coding them as 0 drops the average to 5.7 µg/m³, as if 2,601 counties had perfectly clean air. The county estimates, which cover every county, average 34.9 µg/m³, so the zero-coded number is badly wrong. Keep missing values as `NA` and say what grey means on the map.
+:::
+
+# ⚖️ Part 4: Counts versus rates
+
+The monthly table has `days_gt15`, the number of days in a month with smoke PM2.5 above 15 µg/m³. Multiplying by population gives **person-days**: the total number of smoky days lived by all residents of a county. One is a rate per resident; the other is a total count.
+
+```{r}
+#| eval: false
+june_2023 <- smoke_month |>
+  filter(year == ___, month == ___)
+
+june_map <- counties |>
+  left_join(june_2023, by = "GEOID") |>
+  mutate(person_days = ___ * ___)
+```
+
+Map the rate (days per resident) and the count (person-days, in millions).
+
+```{r}
+#| eval: false
+ggplot(june_map) +
+  geom_sf(aes(fill = ___), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(1, 4, 8, 12, 16)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Rate: smoky days in June 2023",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³, by county, contiguous U.S.",
+    fill = "Days",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+
+ggplot(june_map) +
+  geom_sf(aes(fill = ___ / 1e6), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(0.1, 0.5, 2, 5, 20)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Count: smoky person-days in June 2023",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³ × 2020 population, by county",
+    fill = "Million\nperson-days",
+    caption = "Sources: CSU kriged smoke PM2.5 (O'Dell et al.); U.S. Census Bureau 2020 population."
+  )
+
+june_map |>
+  st_drop_geometry() |>
+  slice_max(___, n = 5) |>
+  select(county_name, STUSPS, days_gt15, pop_2020, person_days)
+
+june_map |>
+  st_drop_geometry() |>
+  slice_max(days_gt15, n = 3) |>
+  select(county_name, STUSPS, days_gt15, pop_2020, person_days)
+```
+
+Which map looks more like a map of where people live? Which county had the most person-days, and did it also have the most smoky days? Which map would you use to compare how smoky June was **for a typical resident** of each county?
+
+::: {.callout-tip collapse="true"}
+## Check the counts-versus-rates maps
+
+```{r}
+june_2023 <- smoke_month |>
+  filter(year == 2023, month == 6)
+
+june_map <- counties |>
+  left_join(june_2023, by = "GEOID") |>
+  mutate(person_days = days_gt15 * pop_2020)
+```
+
+```{r}
+ggplot(june_map) +
+  geom_sf(aes(fill = days_gt15), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(1, 4, 8, 12, 16)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Rate: smoky days in June 2023",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³, by county, contiguous U.S.",
+    fill = "Days",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+
+ggplot(june_map) +
+  geom_sf(aes(fill = person_days / 1e6), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(0.1, 0.5, 2, 5, 20)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Count: smoky person-days in June 2023",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³ × 2020 population, by county",
+    fill = "Million\nperson-days",
+    caption = "Sources: CSU kriged smoke PM2.5 (O'Dell et al.); U.S. Census Bureau 2020 population."
+  )
+
+june_map |>
+  st_drop_geometry() |>
+  slice_max(person_days, n = 5) |>
+  select(county_name, STUSPS, days_gt15, pop_2020, person_days)
+
+june_map |>
+  st_drop_geometry() |>
+  slice_max(days_gt15, n = 3) |>
+  select(county_name, STUSPS, days_gt15, pop_2020, person_days)
+```
+
+The person-days map looks more like a population map, at least inside the smoky Midwest and East: there it picks out the big counties (Cook, Wayne, Queens, Kings, and Oakland lead). Outside the smoke, even huge counties such as Los Angeles, Harris, and Maricopa are pale, because 0 smoky days times any population is still 0; a count is large only where both the rate and the population are large. Cook County (Chicago) leads with about 47.5 million person-days, but it had only 9 smoky days; Ottawa County, Michigan, and Brown and Winnebago Counties, Wisconsin, had the most, 17. To compare how smoky June was for a typical resident, map the rate, `days_gt15`; use person-days only when the question is the total amount of exposure.
+:::
+
+# 📍 Part 5: Air-quality monitors as points
+
+## 5A. Monitors on June 28 over the county map
+
+A monitor table has longitude and latitude columns. `st_as_sf()` turns them into point geometry; list longitude (x) before latitude (y), and set the CRS to 4326.
+
+```{r}
+#| eval: false
+aqs_0628 <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  st_as_sf(coords = c(___, ___), crs = ___)
+
+nrow(aqs_0628)
+```
+
+Monitors measure PM2.5 from **all** sources, so compare them with the county `total_pm25`, not `smoke_pm25`. Both layers map a variable to `fill` (the points use `shape = 21`, a circle with a fill), so one binned scale colors the counties and the monitors the same way.
+
+```{r}
+#| eval: false
+ggplot() +
+  geom_sf(data = smoke_0628_map, aes(fill = ___), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  geom_sf(
+    data = aqs_0628, aes(fill = ___),
+    shape = 21, color = "black", size = 1.8, stroke = 0.3
+  ) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(5, 15, 35, 75, 150)) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-97, -70), ylim = c(35, 48),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "County estimates and EPA monitors, June 28, 2023",
+    subtitle = "Daily total PM2.5: counties (population-weighted) and EPA monitors (circles)",
+    fill = "µg/m³",
+    caption = "Sources: CSU kriged PM2.5 (O'Dell et al.); EPA Air Quality System. Albers equal-area projection."
+  )
+```
+
+How many monitors reported on June 28? Do most circles match the color of the county around them?
+
+::: {.callout-tip collapse="true"}
+## Check the monitor map
+
+```{r}
+aqs_0628 <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+nrow(aqs_0628)
+```
+
+```{r}
+ggplot() +
+  geom_sf(data = smoke_0628_map, aes(fill = total_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.2) +
+  geom_sf(
+    data = aqs_0628, aes(fill = pm25),
+    shape = 21, color = "black", size = 1.8, stroke = 0.3
+  ) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(5, 15, 35, 75, 150)) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-97, -70), ylim = c(35, 48),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "County estimates and EPA monitors, June 28, 2023",
+    subtitle = "Daily total PM2.5: counties (population-weighted) and EPA monitors (circles)",
+    fill = "µg/m³",
+    caption = "Sources: CSU kriged PM2.5 (O'Dell et al.); EPA Air Quality System. Albers equal-area projection."
+  )
+```
+
+756 monitors reported on June 28, 2023. Most circles blend into the county color around them. A few stand out, for example in the Chicago area, where neighboring monitors fall into different bins.
+:::
+
+## 5B. Monitors versus county values
+
+Join each monitor to its county's `total_pm25` by `GEOID`. Put the county value on the x-axis and the monitor value on the y-axis. The dashed 45° line marks perfect agreement. `cor()` computes the correlation, a number from −1 to 1 that measures how closely the points follow one straight line.
+
+```{r}
+#| eval: false
+aqs_compare <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  left_join(
+    smoke_0628 |> select(GEOID, total_pm25),
+    by = ___
+  )
+
+ggplot(aqs_compare, aes(x = ___, y = ___)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  geom_point(alpha = 0.5) +
+  labs(
+    title = "Monitors versus their county's estimate, June 28, 2023",
+    subtitle = "Daily total PM2.5 (µg/m³); dashed line = perfect agreement",
+    x = "County estimate (population-weighted, µg/m³)",
+    y = "Monitor reading (µg/m³)",
+    caption = "Sources: EPA Air Quality System; CSU kriged PM2.5 (O'Dell et al.)."
+  ) +
+  theme_minimal(base_size = 12)
+
+aqs_compare |>
+  summarize(
+    monitors = n(),
+    correlation = cor(pm25, total_pm25),
+    share_within_10 = mean(abs(pm25 - total_pm25) <= 10)
+  )
+
+aqs_compare |>
+  mutate(gap = pm25 - total_pm25) |>
+  slice_max(abs(gap), n = 3)
+```
+
+How closely do monitors and county values agree? Look at the largest gaps. Give two reasons why a single monitor can differ from its county's value.
+
+::: {.callout-tip collapse="true"}
+## Check the monitor comparison
+
+```{r}
+aqs_compare <- aqs |>
+  filter(date == as.Date("2023-06-28")) |>
+  left_join(
+    smoke_0628 |> select(GEOID, total_pm25),
+    by = "GEOID"
+  )
+
+ggplot(aqs_compare, aes(x = total_pm25, y = pm25)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  geom_point(alpha = 0.5) +
+  labs(
+    title = "Monitors versus their county's estimate, June 28, 2023",
+    subtitle = "Daily total PM2.5 (µg/m³); dashed line = perfect agreement",
+    x = "County estimate (population-weighted, µg/m³)",
+    y = "Monitor reading (µg/m³)",
+    caption = "Sources: EPA Air Quality System; CSU kriged PM2.5 (O'Dell et al.)."
+  ) +
+  theme_minimal(base_size = 12)
+
+aqs_compare |>
+  summarize(
+    monitors = n(),
+    correlation = cor(pm25, total_pm25),
+    share_within_10 = mean(abs(pm25 - total_pm25) <= 10)
+  )
+
+aqs_compare |>
+  mutate(gap = pm25 - total_pm25) |>
+  slice_max(abs(gap), n = 3)
+```
+
+Agreement is close: the correlation across 756 monitors is 0.99, and 94% of monitors are within 10 µg/m³ of their county's value. The largest gaps are in the Chicago area; one Cook County monitor read 22.8 µg/m³ while the county estimate was 97.9. A monitor measures air at one spot, while the county value is a population-weighted average of a smoothed 15 km grid, and a monitor can sit in a cleaner or smokier pocket than the county average. Close agreement is also expected because the gridded estimate is built partly from these same monitors.
+:::
+
+# 🔥 Part 6: Fires and burned areas in Canada
+
+## 6A. Fire detections by month
+
+Most 2023 detections occurred from May through September (months 5 to 9). `local_date` is the local solar date of each detection (the UTC time shifted by longitude), so a nighttime detection counts on the local day it happened. Keep those months, label them, and turn the table into points. The fire table is sorted by date, so `geom_sf()` would draw September last, on top of earlier months in the same places. Shuffle the rows with `slice_sample(prop = 1)` so that no month is always drawn on top.
+
+```{r}
+#| eval: false
+set.seed(399)
+fires_sf <- fires |>
+  filter(month(local_date) %in% ___) |>
+  mutate(month = month(local_date, label = TRUE)) |>
+  slice_sample(prop = 1) |>  # shuffle the drawing order
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+nrow(fires_sf)
+
+ggplot() +
+  geom_sf(data = provinces, fill = "grey95", color = "grey60", linewidth = 0.2) +
+  geom_sf(data = fires_sf, aes(color = ___), size = 0.05, alpha = 0.4) +
+  scale_color_viridis_d(option = "plasma", end = 0.9) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  coord_sf(crs = "ESRI:102009") +
+  labs(
+    title = "Where and when Canada burned in 2023",
+    subtitle = "MODIS active-fire detections, May–September 2023, colored by local month",
+    color = "Month",
+    caption = "Sources: NASA FIRMS MODIS Collection 6.1; Statistics Canada 2021 boundaries. Lambert conformal conic projection."
+  )
+```
+
+Count the detections by province and month. `pivot_wider()` spreads the months into columns, so each province becomes one row.
+
+```{r}
+#| eval: false
+fires_sf |>
+  st_drop_geometry() |>
+  count(prov_abbr, ___) |>
+  pivot_wider(names_from = month, values_from = n, values_fill = 0) |>
+  arrange(desc(Jun))
+```
+
+How many detections are on the map? Using the map and the table, which parts of Canada burned early in the season (May–June), and which burned later (July–September)? Why can a single map with many overlapping points make one month look bigger than it was?
+
+::: {.callout-tip collapse="true"}
+## Check the fire map
+
+```{r}
+set.seed(399)
+fires_sf <- fires |>
+  filter(month(local_date) %in% 5:9) |>
+  mutate(month = month(local_date, label = TRUE)) |>
+  slice_sample(prop = 1) |>  # shuffle the drawing order
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+nrow(fires_sf)
+
+ggplot() +
+  geom_sf(data = provinces, fill = "grey95", color = "grey60", linewidth = 0.2) +
+  geom_sf(data = fires_sf, aes(color = month), size = 0.05, alpha = 0.4) +
+  scale_color_viridis_d(option = "plasma", end = 0.9) +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  coord_sf(crs = "ESRI:102009") +
+  labs(
+    title = "Where and when Canada burned in 2023",
+    subtitle = "MODIS active-fire detections, May–September 2023, colored by local month",
+    color = "Month",
+    caption = "Sources: NASA FIRMS MODIS Collection 6.1; Statistics Canada 2021 boundaries. Lambert conformal conic projection."
+  )
+```
+
+```{r}
+fires_sf |>
+  st_drop_geometry() |>
+  count(prov_abbr, month) |>
+  pivot_wider(names_from = month, values_from = n, values_fill = 0) |>
+  arrange(desc(Jun))
+```
+
+The map shows 275,742 detections (98% of the 280,457 in 2023). Early fires were in Alberta and Saskatchewan (May) and Quebec (June: 20,504 detections, the most of any province that month). Later fires were concentrated in the Northwest Territories, British Columbia, and Alberta in July and August (the Yukon burned almost only in those two months), with British Columbia and Alberta still burning in September. On a single map, points drawn later cover earlier ones in the same place. Before shuffling, September points covered many July–August detections in Alberta, British Columbia, and the southern Northwest Territories, even though the Northwest Territories had 29,830 detections in August and only 6,927 in September. Check a crowded point map against a count table.
+:::
+
+## 6B. Check a point-in-polygon join
+
+The fire table already has a province label, `prov_abbr`. Use `st_join()` to find which province polygon each point falls in, and compare the two labels.
+
+```{r}
+#| eval: false
+fires_joined <- fires_sf |>
+  ___(provinces |> select(prov_join = prov_abbr))
+
+nrow(fires_sf)
+nrow(fires_joined)
+
+fires_joined |>
+  st_drop_geometry() |>
+  count(match = prov_abbr == ___)
+
+fires_joined |>
+  st_drop_geometry() |>
+  filter(is.na(prov_join) | prov_abbr != prov_join) |>
+  count(prov_abbr, prov_join, sort = TRUE)
+```
+
+Does `fires_joined` have the same number of rows as `fires_sf`? (`st_join()` returns one row for every polygon a point falls in, so polygons that overlap would add rows.) How many detections got a different province, or no province at all (`NA`)? Where are they, and why can a spatial join disagree with the label?
+
+::: {.callout-tip collapse="true"}
+## Check the point-in-polygon join
+
+```{r}
+fires_joined <- fires_sf |>
+  st_join(provinces |> select(prov_join = prov_abbr))
+
+nrow(fires_sf)
+nrow(fires_joined)
+
+fires_joined |>
+  st_drop_geometry() |>
+  count(match = prov_abbr == prov_join)
+
+fires_joined |>
+  st_drop_geometry() |>
+  filter(is.na(prov_join) | prov_abbr != prov_join) |>
+  count(prov_abbr, prov_join, sort = TRUE)
+```
+
+Both `fires_sf` and `fires_joined` have 275,742 rows. The province polygons in the course file share their borders exactly and do not overlap, so each detection falls in at most one polygon and `st_join()` returns exactly one row per detection. A detection outside every polygon keeps its row, with `NA` in `prov_join`. Had any polygons overlapped, a detection inside two of them would appear twice, which is why you should always compare `nrow()` before and after a spatial join.
+
+In the `count()` table, 275,488 detections (99.9%) are `TRUE` (same province), 236 are `FALSE` (a different province), and 18 are `NA` (no province). Of the 236, 228 are Northwest Territories detections just north of the 60th parallel that land in British Columbia (150), Alberta (67), or Saskatchewan (11); the other 8 sit on the Alberta–Saskatchewan border (6), the Ontario–Quebec border (1), and the Northwest Territories–Nunavut border (1). Of the 18 `NA` detections, 15 sit just north of the U.S. border but south of the course file's version of it (13 in British Columbia and 2 in Manitoba), and 2 sit just off the simplified shoreline (near the St. Lawrence River in Quebec and on the Arctic coast in Nunavut). The last one, in Nunavut, lies on a small island in James Bay, about 15 km from the nearest polygon, because the course file drops islands smaller than 250 km². Apart from that island, every disagreement is within 1.5 km of the detection's own province.
+
+The label comes from a detailed boundary file, while the course file is simplified. Along the 49th and 60th parallels, it keeps border points mostly 120 to 230 km apart. By default, `sf` connects two border points by the shortest route over the round Earth, and between two points on the same line of latitude, that route bends slightly toward the North Pole, by up to about 1.7 km along the 60th parallel and about 1.2 km along the 49th parallel. So British Columbia, Alberta, and Saskatchewan reach just past the 60th parallel into the Northwest Territories, and Canada's southern edge stops just short of the U.S. border. A detection within a kilometer or two of a border or a coast can therefore land in the wrong province or in no province. Check a spatial join against another source when you can.
+:::
+
+## 6C. Burned-area outlines by cause
+
+Each outline is the fire's outer edge with the unburned patches inside it filled in, so it can look larger than the area that actually burned. `area_ha` is the official burned area in hectares (100 ha = 1 km²).
+
+```{r}
+#| eval: false
+nbac |>
+  st_drop_geometry() |>
+  group_by(___) |>
+  summarize(fires = n(), burned_million_ha = sum(area_ha) / 1e6)
+
+ggplot() +
+  geom_sf(data = provinces, fill = "grey95", color = "grey60", linewidth = 0.2) +
+  geom_sf(data = nbac, aes(fill = ___), color = NA) +
+  scale_fill_manual(
+    values = c(Natural = "#d95f02", Human = "#1b9e77", Undetermined = "grey45")
+  ) +
+  coord_sf(crs = "ESRI:102009") +
+  labs(
+    title = "Burned areas of 2023 Canadian fires, by cause",
+    subtitle = "Outer outlines of 968 fires with parts of at least 1 km²",
+    fill = "Cause",
+    caption = "Source: CWFIS National Burned Area Composite (Natural Resources Canada). Lambert conformal conic projection."
+  )
+```
+
+Which cause accounts for most of the burned area? Which cause produced the most fires in this file?
+
+::: {.callout-tip collapse="true"}
+## Check the burned-area map
+
+```{r}
+nbac |>
+  st_drop_geometry() |>
+  group_by(cause) |>
+  summarize(fires = n(), burned_million_ha = sum(area_ha) / 1e6)
+
+ggplot() +
+  geom_sf(data = provinces, fill = "grey95", color = "grey60", linewidth = 0.2) +
+  geom_sf(data = nbac, aes(fill = cause), color = NA) +
+  scale_fill_manual(
+    values = c(Natural = "#d95f02", Human = "#1b9e77", Undetermined = "grey45")
+  ) +
+  coord_sf(crs = "ESRI:102009") +
+  labs(
+    title = "Burned areas of 2023 Canadian fires, by cause",
+    subtitle = "Outer outlines of 968 fires with parts of at least 1 km²",
+    fill = "Cause",
+    caption = "Source: CWFIS National Burned Area Composite (Natural Resources Canada). Lambert conformal conic projection."
+  )
+```
+
+Natural causes (such as lightning) dominate both ways: 755 of the 968 fires and about 13.9 million of the 14.8 million hectares in this file. Human-caused fires (67) burned only about 0.4 million hectares. The fire counts describe this file only: it keeps the 968 fires with parts of at least 1 km² out of 2,244 fires in the full 2023 record, so many small fires are left out, although together they add little burned area.
+:::
+
+# 🎞️ Part 7: Small multiples
+
+## 7A. Daily smoke, June 26–30, 2023
+
+Keep five days, join them to the counties, and draw one small map per day with `facet_wrap()`. Zoom to the Midwest and East.
+
+```{r}
+#| eval: false
+episode <- smoke_day |>
+  filter(date >= as.Date("2023-06-26"), date <= as.Date(___))
+
+episode_map <- counties |>
+  left_join(episode, by = "GEOID")
+
+nrow(episode_map)
+
+ggplot(episode_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.15) +
+  facet_wrap(~ ___, nrow = 2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(5, 15, 35, 75, 150)) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-100, -67), ylim = c(33, 49),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "Wildfire smoke PM2.5, June 26–30, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average, Midwest and East",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+How many rows does `episode_map` have, and why? Where was the heaviest smoke on each day, and which way did it move from June 26 to June 30?
+
+::: {.callout-tip collapse="true"}
+## Check the daily small multiples
+
+```{r}
+#| fig-height: 5
+episode <- smoke_day |>
+  filter(date >= as.Date("2023-06-26"), date <= as.Date("2023-06-30"))
+
+episode_map <- counties |>
+  left_join(episode, by = "GEOID")
+
+nrow(episode_map)
+
+ggplot(episode_map) +
+  geom_sf(aes(fill = smoke_pm25), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.15) +
+  facet_wrap(~ date, nrow = 2) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(5, 15, 35, 75, 150)) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-100, -67), ylim = c(33, 49),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "Wildfire smoke PM2.5, June 26–30, 2023",
+    subtitle = "Daily smoke PM2.5, county population-weighted average, Midwest and East",
+    fill = "µg/m³",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+`episode_map` has 15,540 rows: each of the 3,108 counties appears once for each of the 5 days, and `facet_wrap(~ date)` draws one panel per day. On June 26 smoke above 35 µg/m³ covered much of Wisconsin and parts of Michigan, with lighter smoke over Minnesota. On June 27 smoke above 75 µg/m³ spread over Wisconsin, Michigan, Illinois, and Indiana, and on June 28 it peaked above 150 µg/m³ in central Illinois and northeastern Ohio. On June 29 the band shifted east, from Wisconsin to Pennsylvania, Maryland, and Virginia. By June 30 the Midwest had mostly cleared, while most of Pennsylvania, New York, New Jersey, Connecticut, Delaware, and Maryland, and much of Virginia, from Roanoke and the North Carolina line north to the state's northern tip near Washington, D.C. (51 of its 133 counties and independent cities), still had smoke above 35 µg/m³.
+:::
+
+## 7B. Annual smoky days, 2019–2025
+
+Add up the monthly `days_gt15` into a yearly total for each county from 2019 onward, then draw one map per year. Finally, compute the share of counties in each Census region with 10 or more smoky days in each year.
+
+```{r}
+#| eval: false
+annual_days <- smoke_month |>
+  filter(year >= ___) |>
+  group_by(GEOID, ___) |>
+  summarize(days_gt15 = sum(days_gt15), .groups = "drop")
+
+annual_map <- counties |>
+  left_join(annual_days, by = "GEOID")
+
+ggplot(annual_map) +
+  geom_sf(aes(fill = days_gt15), color = NA) +
+  facet_wrap(~ ___, ncol = 4) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(1, 5, 10, 20, 40)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Smoky days per year, 2019–2025",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³, by county, contiguous U.S.",
+    fill = "Days",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+```{r}
+#| eval: false
+annual_map |>
+  st_drop_geometry() |>
+  group_by(region, year) |>
+  summarize(share_10_plus = mean(days_gt15 >= ___), .groups = "drop") |>
+  pivot_wider(names_from = region, values_from = share_10_plus)
+```
+
+Which year stands out in the Midwest and East? Which year stands out in the West?
+
+::: {.callout-tip collapse="true"}
+## Check the annual small multiples
+
+```{r}
+#| fig-height: 4
+annual_days <- smoke_month |>
+  filter(year >= 2019) |>
+  group_by(GEOID, year) |>
+  summarize(days_gt15 = sum(days_gt15), .groups = "drop")
+
+annual_map <- counties |>
+  left_join(annual_days, by = "GEOID")
+
+ggplot(annual_map) +
+  geom_sf(aes(fill = days_gt15), color = NA) +
+  facet_wrap(~ year, ncol = 4) +
+  scale_fill_fermenter(palette = "YlOrRd", direction = 1, breaks = c(1, 5, 10, 20, 40)) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Smoky days per year, 2019–2025",
+    subtitle = "Days with smoke PM2.5 above 15 µg/m³, by county, contiguous U.S.",
+    fill = "Days",
+    caption = "Source: CSU kriged smoke PM2.5 (O'Dell et al.). Albers equal-area projection."
+  )
+```
+
+```{r}
+annual_map |>
+  st_drop_geometry() |>
+  group_by(region, year) |>
+  summarize(share_10_plus = mean(days_gt15 >= 10), .groups = "drop") |>
+  pivot_wider(names_from = region, values_from = share_10_plus)
+```
+
+2023 stands out in the Midwest and Northeast: about 72% of counties in each region had 10 or more smoky days, and the upper Midwest had 20 to 40. 2025 comes next there (40% of Midwest counties and 30% of Northeast counties at 10 or more). In the West, 2020 and 2021 both stand out: 61% and 57% of western counties had 10 or more smoky days, and in 2020 every county above 40 days was in California (12 counties, mostly in the Sierra Nevada and the Central Valley). Smoke in 2021 was more widespread (41% of western counties at 20 or more days, versus 21% in 2020), passed 40 days in northern California, Nevada, and southern Oregon, and reached Montana, the Dakotas, and Minnesota. Still, 2020 was the smokier year for the average western resident because heavily populated California was hit hardest (about 14 smoky days per person versus 6). The 2024 and 2025 values come from newer CSU data releases than 2006–2023, so compare those years with some care.
+:::
+
+# ☁️ Part 8: Smoke overhead versus smoke at breathing height
+
+NOAA analysts draw smoke plumes from satellite images. A plume shows smoke somewhere in the air above a place, often high up; it does not show whether that smoke reached the ground. The plume `date` is the UTC date of the plume's start time.
+
+## 8A. Counties under Medium or Heavy plumes on June 28
+
+`st_filter()` keeps the rows of one `sf` object that overlap (intersect) any shape in another: a county is kept if any part of it lies inside a plume, whether it sits fully inside or crosses the plume's edge.
+
+```{r}
+#| eval: false
+plumes_0628 <- plumes |>
+  filter(
+    date == as.Date("2023-06-28"),
+    density %in% c(___, ___)
+  ) |>
+  mutate(density = factor(density, levels = c("Medium", "Heavy")))
+
+counties_under <- counties |>
+  ___(plumes_0628)
+
+nrow(counties_under)
+
+ggplot() +
+  geom_sf(data = counties, fill = "grey95", color = NA) +
+  geom_sf(data = counties_under, fill = "#fdae6b", color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey40", linewidth = 0.15) +
+  geom_sf(data = plumes_0628, aes(color = density), fill = NA, linewidth = 0.4) +
+  scale_color_manual(values = c(Medium = "#3182bd", Heavy = "black")) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-125, -66.5), ylim = c(24, 50),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "Counties under a Medium or Heavy smoke plume, June 28, 2023 (UTC)",
+    subtitle = "Orange = county overlaps a plume (inside it or crossing its edge); lines = plume outlines",
+    color = "Plume density",
+    caption = "Sources: NOAA Hazard Mapping System smoke polygons; U.S. Census Bureau 2020 boundaries."
+  ) +
+  theme(plot.subtitle = element_text(margin = margin(b = 8)))
+```
+
+About how much of the country sits under the plumes on June 28? How many counties overlap a plume?
+
+::: {.callout-tip collapse="true"}
+## Check the plume map
+
+```{r}
+plumes_0628 <- plumes |>
+  filter(
+    date == as.Date("2023-06-28"),
+    density %in% c("Medium", "Heavy")
+  ) |>
+  mutate(density = factor(density, levels = c("Medium", "Heavy")))
+
+counties_under <- counties |>
+  st_filter(plumes_0628)
+
+nrow(counties_under)
+
+ggplot() +
+  geom_sf(data = counties, fill = "grey95", color = NA) +
+  geom_sf(data = counties_under, fill = "#fdae6b", color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey40", linewidth = 0.15) +
+  geom_sf(data = plumes_0628, aes(color = density), fill = NA, linewidth = 0.4) +
+  scale_color_manual(values = c(Medium = "#3182bd", Heavy = "black")) +
+  coord_sf(
+    crs = "ESRI:102003",
+    xlim = c(-125, -66.5), ylim = c(24, 50),
+    default_crs = st_crs(4326)
+  ) +
+  labs(
+    title = "Counties under a Medium or Heavy smoke plume, June 28, 2023 (UTC)",
+    subtitle = "Orange = county overlaps a plume (inside it or crossing its edge); lines = plume outlines",
+    color = "Plume density",
+    caption = "Sources: NOAA Hazard Mapping System smoke polygons; U.S. Census Bureau 2020 boundaries."
+  ) +
+  theme(plot.subtitle = element_text(margin = margin(b = 8)))
+```
+
+On June 28 the Medium and Heavy plumes cover most of the eastern half of the country, from Minnesota, Iowa, and Louisiana east to the Atlantic (except all of New England, northern and eastern upstate New York, and southern Florida), plus small patches along the Canadian border in Montana and North Dakota and in Arizona and Texas: 1,853 of the 3,108 counties overlap a plume.
+:::
+
+## 8B. Population under the plumes versus population with smoky air
+
+```{r}
+#| eval: false
+plume_check <- smoke_0628_map |>
+  st_drop_geometry() |>
+  mutate(
+    under_plume = GEOID %in% counties_under$___,
+    over_35 = smoke_pm25 > ___
+  )
+
+plume_check |>
+  summarize(
+    people_under_plume_millions = sum(pop_2020[under_plume]) / 1e6,
+    people_over_35_millions = sum(pop_2020[over_35]) / 1e6
+  )
+
+plume_check |>
+  group_by(under_plume, over_35) |>
+  summarize(
+    counties = n(),
+    people_millions = sum(___) / 1e6,
+    .groups = "drop"
+  )
+```
+
+How many people lived under a Medium or Heavy plume, and how many lived in counties with smoke PM2.5 above 35 µg/m³? Why are the two numbers so different?
+
+::: {.callout-tip collapse="true"}
+## Check the population comparison
+
+```{r}
+plume_check <- smoke_0628_map |>
+  st_drop_geometry() |>
+  mutate(
+    under_plume = GEOID %in% counties_under$GEOID,
+    over_35 = smoke_pm25 > 35
+  )
+
+plume_check |>
+  summarize(
+    people_under_plume_millions = sum(pop_2020[under_plume]) / 1e6,
+    people_over_35_millions = sum(pop_2020[over_35]) / 1e6
+  )
+
+plume_check |>
+  group_by(under_plume, over_35) |>
+  summarize(
+    counties = n(),
+    people_millions = sum(pop_2020) / 1e6,
+    .groups = "drop"
+  )
+```
+
+About 182.6 million people lived in counties overlapping a Medium or Heavy plume, but only 76.5 million lived in counties with surface smoke above 35 µg/m³. Nearly all of the smoky counties (836 of 842) were under a Medium or Heavy plume, but that match is built into the data: the smoke PM2.5 estimate counts pollution as wildfire smoke only on days when an HMS plume covers the place (a county with `hms_share` of 0 always has `smoke_pm25` of exactly 0), and the six exceptions, all in Minnesota, sat under Light plumes. The comparison that tells us something new goes the other way: 1,017 plume counties with 106 million people had surface smoke at or below 35. A plume marks smoke anywhere in the air column, often high above the ground; only some of it mixes down to the air people breathe. Also, a county counts as "under" a plume if any part of it lies inside the plume, even a small corner, so the whole county's population is counted. Finally, the timing differs a little: plume dates are UTC start dates, while the county values are calendar-day averages, so the two June 28 layers do not line up exactly.
+:::
+
+# 🍁 Part 9: How much fire smoke came from Canada?
+
+The EPA EMBER project ran an air-quality computer model three ways: with all emissions, with no fires, and with no Canadian fires. The differences give **modeled** PM2.5 from all fires (`pm25_all_fires`) and from Canadian fires (`pm25_canada_fires`). These are model estimates, not measurements.
+
+## 9A. County shares for June 2023
+
+Average each county's daily values over June, then divide Canadian-fire PM2.5 by all-fire PM2.5.
+
+```{r}
+#| eval: false
+ember_county <- ember |>
+  group_by(___) |>
+  summarize(
+    all_fires = mean(pm25_all_fires),
+    canada_fires = mean(pm25_canada_fires)
+  ) |>
+  mutate(canada_share = ___ / ___)
+
+summary(ember_county$canada_share)
+```
+
+A share runs from 0 (no fire smoke from Canada) to 1 (all of it from Canada), so use a sequential color scale with fixed limits. Save diverging scales for differences, such as June 2023 minus a usual June, where 0 is the natural middle.
+
+```{r}
+#| eval: false
+counties |>
+  left_join(ember_county, by = "GEOID") |>
+  ggplot() +
+  geom_sf(aes(fill = canada_share), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.15) +
+  scale_fill_gradient(
+    low = "grey97", high = "#b2182b",
+    limits = c(___, ___), labels = label_percent()
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Share of fire PM2.5 from Canadian fires, June 2023",
+    subtitle = "Modeled June mean, by county; darker red = larger share from Canada",
+    fill = "Share",
+    caption = "Source: EPA EMBER CMAQ model runs (modeled, not measured). Albers equal-area projection."
+  )
+```
+
+What is the median county share? Where did Canadian fires supply less than half of the fire smoke?
+
+::: {.callout-tip collapse="true"}
+## Check the county shares
+
+```{r}
+ember_county <- ember |>
+  group_by(GEOID) |>
+  summarize(
+    all_fires = mean(pm25_all_fires),
+    canada_fires = mean(pm25_canada_fires)
+  ) |>
+  mutate(canada_share = canada_fires / all_fires)
+
+summary(ember_county$canada_share)
+```
+
+```{r}
+counties |>
+  left_join(ember_county, by = "GEOID") |>
+  ggplot() +
+  geom_sf(aes(fill = canada_share), color = NA) +
+  geom_sf(data = states, fill = NA, color = "grey30", linewidth = 0.15) +
+  scale_fill_gradient(
+    low = "grey97", high = "#b2182b",
+    limits = c(0, 1), labels = label_percent()
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Share of fire PM2.5 from Canadian fires, June 2023",
+    subtitle = "Modeled June mean, by county; darker red = larger share from Canada",
+    fill = "Share",
+    caption = "Source: EPA EMBER CMAQ model runs (modeled, not measured). Albers equal-area projection."
+  )
+```
+
+The median county share is 0.91: in most counties, about nine-tenths of the modeled June fire PM2.5 came from Canadian fires. Shares are near 100% across the Midwest and Northeast. The pale counties, with less than half from Canada, are mainly in California, Oregon, western Nevada, southern Washington, southern Wyoming, and the Southwest (Utah, Colorado, Arizona, New Mexico), plus most of Texas, nearly all of Louisiana (lowest near its southwest coast), and southern and western Oklahoma. There, fire PM2.5 was small overall, so fires outside Canada supplied a larger share of it. In the 624 counties below one-half, the median June fire PM2.5 was only 0.59 µg/m³, compared with 6.06 µg/m³ in the other 2,484 counties.
+:::
+
+## 9B. Aggregate counties to states with population weights
+
+A state value should describe the typical **resident**, so weight each county by its population with `weighted.mean()`. Then join the state table to the state polygons.
+
+```{r}
+#| eval: false
+ember_state <- ember_county |>
+  left_join(st_drop_geometry(counties), by = "GEOID") |>
+  group_by(STUSPS) |>
+  summarize(
+    all_fires = weighted.mean(all_fires, w = ___),
+    canada_fires = weighted.mean(canada_fires, w = ___)
+  ) |>
+  mutate(canada_share = canada_fires / all_fires)
+
+state_map <- states |>
+  left_join(ember_state, by = ___)
+
+ggplot(state_map) +
+  geom_sf(aes(fill = canada_share), color = "white", linewidth = 0.3) +
+  geom_sf_text(
+    data = filter(state_map, STUSPS != "DC"), aes(label = STUSPS),
+    size = 2.3, color = "grey20", check_overlap = TRUE
+  ) +
+  scale_fill_gradient(
+    low = "grey97", high = "#b2182b",
+    limits = c(0, 1), labels = label_percent()
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Share of fire PM2.5 from Canadian fires, by state, June 2023",
+    subtitle = "Population-weighted state means of modeled county values",
+    fill = "Share",
+    caption = "Source: EPA EMBER CMAQ model runs (modeled, not measured); U.S. Census Bureau 2020 population."
+  )
+
+ember_state |>
+  filter(canada_share < 0.5) |>
+  arrange(canada_share)
+
+ember_state |> filter(STUSPS %in% c("NM", "IL"))
+```
+
+Which states received less than half of their fire smoke from Canadian fires? Why weight by population instead of taking a simple average over counties? New Mexico has the lowest share. Compare its `all_fires` with Illinois's: why does a low share in New Mexico say little about how smoky its air was?
+
+::: {.callout-tip collapse="true"}
+## Check the state aggregation
+
+```{r}
+ember_state <- ember_county |>
+  left_join(st_drop_geometry(counties), by = "GEOID") |>
+  group_by(STUSPS) |>
+  summarize(
+    all_fires = weighted.mean(all_fires, w = pop_2020),
+    canada_fires = weighted.mean(canada_fires, w = pop_2020)
+  ) |>
+  mutate(canada_share = canada_fires / all_fires)
+
+state_map <- states |>
+  left_join(ember_state, by = "STUSPS")
+
+ggplot(state_map) +
+  geom_sf(aes(fill = canada_share), color = "white", linewidth = 0.3) +
+  geom_sf_text(
+    data = filter(state_map, STUSPS != "DC"), aes(label = STUSPS),
+    size = 2.3, color = "grey20", check_overlap = TRUE
+  ) +
+  scale_fill_gradient(
+    low = "grey97", high = "#b2182b",
+    limits = c(0, 1), labels = label_percent()
+  ) +
+  coord_sf(crs = "ESRI:102003") +
+  labs(
+    title = "Share of fire PM2.5 from Canadian fires, by state, June 2023",
+    subtitle = "Population-weighted state means of modeled county values",
+    fill = "Share",
+    caption = "Source: EPA EMBER CMAQ model runs (modeled, not measured); U.S. Census Bureau 2020 population."
+  )
+
+ember_state |>
+  filter(canada_share < 0.5) |>
+  arrange(canada_share)
+
+ember_state |> filter(STUSPS %in% c("NM", "IL"))
+```
+
+Eleven states had shares below one-half: New Mexico (the lowest, about 7%), Utah, Arizona, Colorado, California, Oregon, Wyoming, Louisiana, Texas, Nevada, and Washington. The highest shares, about 99%, were in Michigan, Indiana, Vermont, Ohio, Illinois, and Wisconsin. Population weights make each state value describe the average resident; a simple average would let a county of 2,000 people count as much as a county of 2 million. New Mexico's fire PM2.5 averaged only 0.43 µg/m³ in June, so its 7% Canadian share is about 0.03 µg/m³; Illinois averaged 16.3 µg/m³, 99% of it from Canada. A share hides the size of the total, so read a share map together with the amount of fire PM2.5 (`all_fires`).
+:::
+
+# 📈 Part 10: Is the data really spatial?
+
+A map shows one moment at a time. To compare **when** smoke peaked in different regions, a line chart can work better. Compute population-weighted daily smoke for each Census region.
+
+```{r}
+#| eval: false
+regional_daily <- smoke_day |>
+  left_join(
+    st_drop_geometry(counties) |> select(GEOID, region, pop_2020),
+    by = "GEOID"
+  ) |>
+  group_by(___, date) |>
+  summarize(smoke_pm25 = weighted.mean(smoke_pm25, w = ___), .groups = "drop")
+
+ggplot(regional_daily, aes(x = date, y = smoke_pm25, color = region)) +
+  geom_line(linewidth = 1) +
+  scale_color_viridis_d(option = "D", end = 0.85) +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
+  labs(
+    title = "Two smoke episodes in June 2023, one region at a time",
+    subtitle = "Daily smoke PM2.5, population-weighted mean by Census region",
+    x = NULL,
+    y = "Smoke PM2.5 (µg/m³)",
+    color = "Region",
+    caption = "Sources: CSU kriged smoke PM2.5 (O'Dell et al.); U.S. Census Bureau 2020 population."
+  ) +
+  theme_minimal(base_size = 12)
+
+regional_daily |>
+  group_by(region) |>
+  slice_max(smoke_pm25, n = 1)
+```
+
+On which day did each region peak? What does this chart show more clearly than the maps in Part 7?
+
+::: {.callout-tip collapse="true"}
+## Check the regional line chart
+
+```{r}
+regional_daily <- smoke_day |>
+  left_join(
+    st_drop_geometry(counties) |> select(GEOID, region, pop_2020),
+    by = "GEOID"
+  ) |>
+  group_by(region, date) |>
+  summarize(smoke_pm25 = weighted.mean(smoke_pm25, w = pop_2020), .groups = "drop")
+
+ggplot(regional_daily, aes(x = date, y = smoke_pm25, color = region)) +
+  geom_line(linewidth = 1) +
+  scale_color_viridis_d(option = "D", end = 0.85) +
+  scale_x_date(date_breaks = "1 week", date_labels = "%b %d") +
+  labs(
+    title = "Two smoke episodes in June 2023, one region at a time",
+    subtitle = "Daily smoke PM2.5, population-weighted mean by Census region",
+    x = NULL,
+    y = "Smoke PM2.5 (µg/m³)",
+    color = "Region",
+    caption = "Sources: CSU kriged smoke PM2.5 (O'Dell et al.); U.S. Census Bureau 2020 population."
+  ) +
+  theme_minimal(base_size = 12)
+
+regional_daily |>
+  group_by(region) |>
+  slice_max(smoke_pm25, n = 1)
+```
+
+The Northeast peaked on June 7 (about 104 µg/m³), the Midwest on June 28 (about 88), and the South on June 29 (about 20); the West stayed below 1 µg/m³ all month. The line chart shows the timing and size of both episodes for all four regions in one picture, which would take thirty maps to show. Regions and counties are containers for a smoke field that does not follow borders, so the map and the line chart answer different questions.
+:::
+
+# ✅ Exit ticket
+
+Submit:
+
+1. **Projection.** Which CRS would you use for one map that shows Canadian fire detections and U.S. county smoke together, and why?
+2. **Rate or count.** To show where June 2023 was smokiest for a typical resident, would you map `days_gt15` or `person_days`? Explain in one sentence.
+3. **Limits of a plume map.** In one sentence, state what an HMS plume map cannot show.
+4. One revised map from this classwork whose title, subtitle, and caption state the date, unit, geography, and source.
+
+::: {.callout-tip collapse="true"}
+## Check sample exit-ticket answers
+
+1. ESRI:102009 (North America Lambert Conformal Conic), because it keeps the shapes of both countries reasonable, while EPSG:4326 stretches northern Canada and ESRI:102003 is designed for the contiguous U.S. only.
+2. `days_gt15`, because it is a rate per resident; `person_days` mostly follows population and would highlight big counties such as Cook County.
+3. A plume map shows smoke somewhere in the air above a place, not whether that smoke reached the ground where people breathe (June 28: 182.6 million people lived in counties overlapping a Medium or Heavy plume, but only 76.5 million lived in counties with surface smoke above 35 µg/m³).
+:::
+
+# Sources
+
+- U.S. Census Bureau. 2020 cartographic boundary files and 2020 centers of population by block group (public domain).
+- Statistics Canada. 2021 boundary files for provinces and territories (Statistics Canada Open Licence).
+- O'Dell, K., et al. Daily wildfire smoke PM2.5 for the contiguous U.S. (Colorado State University). [Dryad, doi:10.5061/dryad.k0p2ngfhv](https://doi.org/10.5061/dryad.k0p2ngfhv) (CC0).
+- U.S. EPA. EMBER CMAQ model runs with and without fire emissions. [Zenodo record 13737754](https://zenodo.org/records/13737754) (CC BY 4.0).
+- U.S. EPA. [Air Quality System daily PM2.5 data](https://aqs.epa.gov/aqsweb/airdata/download_files.html) (public domain).
+- NOAA. [Hazard Mapping System fire and smoke product](https://www.ospo.noaa.gov/products/land/hms.html) (public domain).
+- NASA FIRMS. MODIS Collection 6.1 active fires, [doi:10.5067/FIRMS/MODIS/MCD14ML](https://doi.org/10.5067/FIRMS/MODIS/MCD14ML) (open data; cite NASA FIRMS).
+- Canadian Forest Service. [CWFIS National Burned Area Composite](https://cwfis.cfs.nrcan.gc.ca/datamart), Natural Resources Canada (Open Government Licence – Canada).
+- Healy, Kieran. 2019. *Data Visualization: A Practical Introduction*, Chapter 7, ["Draw Maps"](https://socviz.co/07-maps.html).
